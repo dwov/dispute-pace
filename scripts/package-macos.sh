@@ -12,7 +12,7 @@ lipo -create \
     target/x86_64-apple-darwin/release/dispute-pace \
     -output "$app/Contents/MacOS/dispute-pace"
 chmod +x "$app/Contents/MacOS/dispute-pace"
-lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/dispute-pace"
+lipo "$app/Contents/MacOS/dispute-pace" -verify_arch arm64 x86_64
 
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" assets/app-icon.png --out "$staging/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
