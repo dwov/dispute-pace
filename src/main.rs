@@ -1,0 +1,663 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Session {
+    rate: u32,
+    hours: u32,
+    minutes: u32,
+    elapsed_ms: u64,
+    completed: u32,
+    started: bool,
+    always_on_top: bool,
+    finish_sound: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            rate: 30,
+            hours: 7,
+            minutes: 0,
+            elapsed_ms: 0,
+            completed: 0,
+            started: false,
+            always_on_top: false,
+            finish_sound: true,
+        }
+    }
+}
+
+impl Session {
+    fn duration_ms(&self) -> u64 {
+        (self.hours as u64 * 60 + self.minutes as u64) * 60_000
+    }
+    fn expected(&self) -> u64 {
+        self.elapsed_ms * self.rate as u64 / 3_600_000
+    }
+    fn target(&self) -> u64 {
+        self.duration_ms() * self.rate as u64 / 3_600_000
+    }
+    fn balance(&self) -> i64 {
+        self.expected() as i64 - self.completed as i64
+    }
+    fn finished(&self) -> bool {
+        self.started && self.elapsed_ms >= self.duration_ms()
+    }
+    /// Returns true only on the transition into a completed shift.
+    fn advance(&mut self, ms: u64) -> bool {
+        let was_finished = self.finished();
+        self.elapsed_ms = self.elapsed_ms.saturating_add(ms).min(self.duration_ms());
+        !was_finished && self.finished()
+    }
+    fn next_ms(&self) -> u64 {
+        let boundary = ((self.expected() + 1) * 3_600_000).div_ceil(self.rate as u64);
+        boundary.saturating_sub(self.elapsed_ms)
+    }
+    fn sanitize(&mut self) {
+        self.rate = self.rate.clamp(1, 600);
+        self.hours = self.hours.min(24);
+        self.minutes = self.minutes.min(59);
+        self.elapsed_ms = self.elapsed_ms.min(self.duration_ms());
+    }
+}
+
+struct Palette {
+    panel: Color32,
+    card: Color32,
+    muted: Color32,
+    accent: Color32,
+    behind: Color32,
+    action_fill: Color32,
+    action_text: Color32,
+}
+
+impl Palette {
+    fn for_theme(theme: egui::Theme) -> Self {
+        match theme {
+            egui::Theme::Dark => Self {
+                panel: Color32::from_rgb(19, 24, 29),
+                card: Color32::from_rgb(27, 34, 41),
+                muted: Color32::from_rgb(145, 160, 172),
+                accent: Color32::from_rgb(131, 224, 192),
+                behind: Color32::from_rgb(242, 183, 132),
+                action_fill: Color32::from_rgb(131, 224, 192),
+                action_text: Color32::from_rgb(19, 38, 32),
+            },
+            egui::Theme::Light => Self {
+                panel: Color32::from_rgb(248, 250, 249),
+                card: Color32::from_rgb(235, 241, 238),
+                muted: Color32::from_rgb(73, 91, 87),
+                accent: Color32::from_rgb(21, 108, 80),
+                behind: Color32::from_rgb(150, 73, 21),
+                action_fill: Color32::from_rgb(21, 108, 80),
+                action_text: Color32::WHITE,
+            },
+        }
+    }
+}
+
+fn configure_themes(ctx: &egui::Context) {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        let palette = Palette::for_theme(theme);
+        let mut style = theme.default_style();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.visuals.panel_fill = palette.panel;
+        style.visuals.window_fill = palette.card;
+        style.visuals.selection.bg_fill = palette.action_fill;
+        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.action_text);
+        for widget in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(8);
+            widget.bg_stroke = egui::Stroke::NONE;
+        }
+        if theme == egui::Theme::Dark {
+            style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(225, 232, 236);
+            style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 44, 52);
+            style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 61, 70);
+        }
+        ctx.set_style_of(theme, style);
+    }
+    ctx.set_theme(egui::ThemePreference::System);
+}
+
+struct PaceApp {
+    session: Session,
+    running: bool,
+    last_tick: Instant,
+    confirm_reset: bool,
+    celebration: Option<Celebration>,
+}
+
+impl PaceApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_themes(&cc.egui_ctx);
+        // Apply the compact dimensions even when an older version saved a larger window.
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                320.0, 420.0,
+            )));
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(320.0, 420.0)));
+        let mut session: Session = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "session"))
+            .unwrap_or_default();
+        session.sanitize();
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if session.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
+        Self {
+            session,
+            running: false,
+            last_tick: Instant::now(),
+            confirm_reset: false,
+            celebration: None,
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let mut just_finished = false;
+        if self.running {
+            let delta = now.duration_since(self.last_tick);
+            just_finished = self.session.advance(delta.as_millis() as u64);
+            // Keep sub-millisecond remainder instead of losing it at every frame.
+            self.last_tick += Duration::from_millis(delta.as_millis() as u64);
+            if self.session.finished() {
+                self.running = false;
+            }
+        } else {
+            self.last_tick = now;
+        }
+        just_finished
+    }
+
+    fn celebrate(&mut self, ctx: &egui::Context, preview: bool) {
+        self.celebration = Some(Celebration {
+            started: Instant::now(),
+            preview,
+        });
+        if !preview {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        if self.session.finish_sound {
+            play_finish_sound();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn play_finish_sound() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBeep(sound_type: u32) -> i32;
+    }
+    // Windows queues the user's information sound asynchronously. No pointers or
+    // ownership cross the FFI boundary. A muted system remains muted.
+    unsafe {
+        MessageBeep(0x40);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn play_finish_sound() {
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/usr/bin/afplay")
+            .arg("/System/Library/Sounds/Glass.aiff")
+            .status();
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn play_finish_sound() {}
+
+struct Celebration {
+    started: Instant,
+    preview: bool,
+}
+
+impl Celebration {
+    /// Returns true when dismissed. This UI never changes the shift's counts.
+    fn show(&mut self, ctx: &egui::Context, completed: u32, worked_ms: u64) -> bool {
+        let mut dismissed = false;
+        egui::Window::new(if self.preview {
+            "Celebration preview"
+        } else {
+            "Shift complete"
+        })
+        .id(egui::Id::new("shift-celebration"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(245.0)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .inner_margin(20)
+                .corner_radius(14),
+        )
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("Time to sign off.")
+                        .size(23.0)
+                        .color(Palette::for_theme(ctx.theme()).accent),
+                );
+                ui.add_space(8.0);
+                if self.preview {
+                    ui.label("A little celebration for the end of your day.");
+                    ui.small("Preview only — your shift keeps its progress.");
+                } else {
+                    ui.label(format!(
+                        "{} disputes · {} worked",
+                        completed,
+                        clock(worked_ms)
+                    ));
+                    ui.label("Your working time is complete. Enjoy your break!");
+                }
+                ui.add_space(16.0);
+                if ui.button("Lovely, thanks!").clicked() {
+                    dismissed = true;
+                }
+            });
+        });
+        let age = self.started.elapsed().as_secs_f32();
+        if age < 6.0 {
+            paint_fireworks(ctx, age);
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        dismissed
+    }
+}
+
+fn paint_fireworks(ctx: &egui::Context, age: f32) {
+    let bounds = ctx.screen_rect();
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("fireworks"),
+        ))
+        .with_clip_rect(bounds);
+    let palette = Palette::for_theme(ctx.theme());
+    let colors = [
+        palette.accent,
+        palette.behind,
+        if ctx.theme() == egui::Theme::Dark {
+            Color32::from_rgb(170, 177, 255)
+        } else {
+            Color32::from_rgb(88, 82, 181)
+        },
+        if ctx.theme() == egui::Theme::Dark {
+            Color32::from_rgb(255, 155, 183)
+        } else {
+            Color32::from_rgb(174, 45, 93)
+        },
+    ];
+    // Deterministic bursts: no random dependency, no flashing background, and a
+    // bounded number of particles drawn entirely inside our own window.
+    for burst in 0..8 {
+        let t = age - burst as f32 * 0.52;
+        if !(0.0..1.8).contains(&t) {
+            continue;
+        }
+        let center = egui::pos2(
+            bounds.left() + bounds.width() * (0.18 + (burst * 37 % 65) as f32 / 100.0),
+            bounds.top() + bounds.height() * if burst % 2 == 0 { 0.20 } else { 0.78 },
+        );
+        let color = colors[burst % colors.len()].gamma_multiply((1.0 - t / 1.8).powi(2));
+        for spark in 0..28 {
+            let angle = spark as f32 * std::f32::consts::TAU / 28.0 + burst as f32;
+            let velocity =
+                egui::vec2(angle.cos(), angle.sin()) * (45.0 + (spark % 4) as f32 * 12.0);
+            let position =
+                |time: f32| center + velocity * time + egui::vec2(0.0, 32.0 * time * time);
+            painter.line_segment(
+                [position((t - 0.07).max(0.0)), position(t)],
+                egui::Stroke::new(1.6_f32, color),
+            );
+            painter.circle_filled(position(t), 1.8, color);
+        }
+    }
+}
+
+fn clock(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn stat(ui: &mut egui::Ui, label: &str, value: &str, muted: Color32) {
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.label(RichText::new(label).size(10.0).color(muted));
+    ui.label(RichText::new(value).size(18.0).strong());
+}
+
+impl eframe::App for PaceApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.tick() {
+            self.celebrate(ctx, false);
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let palette = Palette::for_theme(ctx.theme());
+        let mint = palette.accent;
+        let muted = palette.muted;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.panel).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("pace").size(20.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button(RichText::new("⚙").size(18.0).color(muted), |ui| {
+                            ui.set_min_width(180.0);
+                            ui.label(RichText::new("Settings").strong());
+                            ui.separator();
+                            if ui.checkbox(&mut self.session.always_on_top, "Keep on top")
+                                .on_hover_text("Keep this window above other apps.").changed() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.session.always_on_top {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else { egui::WindowLevel::Normal }));
+                            }
+                            ui.checkbox(&mut self.session.finish_sound, "Finish sound")
+                                .on_hover_text("Play a system sound once when your shift ends.");
+                            ui.separator();
+                            if ui.button("Preview celebration").on_hover_text("Try the fireworks and finish alert without changing your shift.").clicked() {
+                                ui.close_menu();
+                                self.celebrate(ctx, true);
+                            }
+                        }).response.on_hover_text("Settings");
+                        let status = if self.session.finished() { "Finished" } else if self.running { "Working" } else if self.session.started { "Paused" } else { "New shift" };
+                        ui.label(RichText::new(status).size(11.0).color(if self.running { mint } else { muted }));
+                    });
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.session.started {
+                    ui.label(RichText::new("Your day, at your pace.").size(20.0));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("HOURLY TARGET").size(10.0).color(muted));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.session.rate).range(1..=600).speed(1));
+                        ui.label(RichText::new("disputes / hour").color(muted));
+                    });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("WORKING TIME").size(10.0).color(muted));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.session.hours).range(0..=24).suffix(" h"));
+                        ui.add(egui::DragValue::new(&mut self.session.minutes).range(0..=59).suffix(" min"));
+                    });
+                    ui.add_space(12.0);
+                    egui::Frame::new().fill(palette.card).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(format!("{} disputes today", self.session.target())).strong());
+                        ui.label(RichText::new(format!("One every {:.0} seconds", 3600.0 / self.session.rate as f64)).size(12.0).color(muted));
+                    });
+                    ui.add_space(8.0);
+                    if ui.add_enabled(self.session.duration_ms() > 0,
+                        egui::Button::new(RichText::new("Start shift").strong().color(palette.action_text))
+                            .fill(palette.action_fill).min_size(egui::vec2(ui.available_width(), 42.0))).clicked() {
+                        self.session.started = true;
+                        self.running = true;
+                        self.last_tick = Instant::now();
+                    }
+                    ui.label(RichText::new("Exclude breaks. Pause when you step away.").size(11.0).color(muted));
+                } else {
+                    let balance = self.session.balance();
+                    let color = if balance > 0 { palette.behind } else { mint };
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(balance.abs().to_string()).size(48.0).color(color));
+                        ui.label(RichText::new(if balance > 0 { "disputes behind" } else if balance < 0 { "disputes ahead" } else { "on pace" }).size(15.0).color(color));
+                    });
+                    ui.add_space(12.0);
+                    if ui.add(egui::Button::new(RichText::new("+  Dispute completed").size(15.0).strong().color(palette.action_text))
+                        .fill(palette.action_fill).min_size(egui::vec2(ui.available_width(), 42.0))).on_hover_text("Record a completed dispute, reducing your pace counter by one.").clicked() {
+                        self.session.completed = self.session.completed.saturating_add(1);
+                    }
+                    ui.add_space(4.0);
+                    egui::Frame::new().fill(palette.card).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.columns(2, |cols| {
+                            stat(&mut cols[0], "COMPLETED", &self.session.completed.to_string(), muted);
+                            stat(&mut cols[1], "EXPECTED", &self.session.expected().to_string(), muted);
+                        });
+                        ui.add_space(6.0);
+                        ui.columns(2, |cols| {
+                            stat(&mut cols[0], "WORKED", &clock(self.session.elapsed_ms), muted);
+                            stat(&mut cols[1], "REMAINING", &clock(self.session.duration_ms().saturating_sub(self.session.elapsed_ms)), muted);
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(self.session.elapsed_ms as f32 / self.session.duration_ms().max(1) as f32).desired_height(4.0).fill(mint));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} / hr", self.session.rate)).size(11.0).color(muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let next = self.session.next_ms();
+                            let label = if self.session.finished() { "Shift complete".to_owned() }
+                                else if self.session.elapsed_ms + next <= self.session.duration_ms() {
+                                    format!("Next in {}", &clock(next.div_ceil(1000) * 1000)[3..])
+                                } else { "Last interval".to_owned() };
+                            ui.label(RichText::new(label).size(11.0).color(muted));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!self.session.finished(), egui::Button::new(if self.running { "Pause" } else { "Resume" })).clicked() {
+                            self.running = !self.running;
+                            self.last_tick = Instant::now();
+                        }
+                        if ui.add_enabled(self.session.completed > 0, egui::Button::new("Undo")).on_hover_text("Remove the last recorded completion").clicked() {
+                            self.session.completed -= 1;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("New shift").clicked() { self.confirm_reset = true; }
+                        });
+                    });
+                }
+                });
+            });
+        if self.confirm_reset {
+            egui::Window::new("Start a new shift?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("This clears the current timer and completed count.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Clear and set up").clicked() {
+                            self.session.elapsed_ms = 0;
+                            self.session.completed = 0;
+                            self.session.started = false;
+                            self.running = false;
+                            self.confirm_reset = false;
+                            self.celebration = None;
+                        }
+                        if ui.button("Keep current shift").clicked() {
+                            self.confirm_reset = false;
+                        }
+                    });
+                });
+        }
+        if let Some(celebration) = &mut self.celebration {
+            if celebration.show(ctx, self.session.completed, self.session.elapsed_ms) {
+                self.celebration = None;
+            }
+        }
+    }
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "session", &self.session);
+    }
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/app-icon.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
+            .with_inner_size([320.0, 420.0])
+            .with_min_inner_size([320.0, 420.0]),
+        persist_window: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Dispute Pace",
+        options,
+        Box::new(|cc| Ok(Box::new(PaceApp::new(cc)))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn system_theme_changes_keep_the_palette_and_text_in_sync() {
+        let ctx = egui::Context::default();
+        configure_themes(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            let input = egui::RawInput {
+                system_theme: Some(theme),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let palette = Palette::for_theme(theme);
+                assert_eq!(ctx.theme(), theme);
+                assert_eq!(ctx.style().visuals.panel_fill, palette.panel);
+                assert_eq!(ctx.style().visuals.window_fill, palette.card);
+                assert_eq!(ctx.style().visuals.dark_mode, theme == egui::Theme::Dark);
+                let text = ctx.style().visuals.text_color();
+                for background in [palette.panel, palette.card] {
+                    for foreground in [text, palette.muted, palette.accent, palette.behind] {
+                        assert!(contrast(foreground, background) >= 4.5);
+                    }
+                }
+                assert!(contrast(palette.action_text, palette.action_fill) >= 4.5);
+            });
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        fn luminance(color: Color32) -> f32 {
+            let [r, g, b, _] = color.to_array().map(|channel| {
+                let s = f32::from(channel) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let a = luminance(a);
+        let b = luminance(b);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn completion_event_fires_once_at_the_shift_boundary() {
+        let mut s = Session {
+            hours: 0,
+            minutes: 1,
+            started: true,
+            ..Session::default()
+        };
+        assert!(!s.advance(59_999));
+        assert!(s.advance(1));
+        assert!(!s.advance(1));
+        assert!(!s.advance(u64::MAX));
+    }
+
+    #[test]
+    fn pause_and_restored_finished_shift_do_not_trigger_alerts() {
+        let mut app = PaceApp {
+            session: Session {
+                hours: 0,
+                minutes: 1,
+                started: true,
+                elapsed_ms: 59_999,
+                ..Session::default()
+            },
+            running: false,
+            last_tick: Instant::now() - Duration::from_secs(5),
+            confirm_reset: false,
+            celebration: None,
+        };
+        assert!(!app.tick());
+        assert_eq!(app.session.elapsed_ms, 59_999);
+        app.running = true;
+        app.last_tick = Instant::now() - Duration::from_millis(5);
+        assert!(app.tick());
+        assert!(!app.running);
+        assert!(!app.tick());
+        // The same finished state loaded on a later launch starts paused.
+        app.last_tick = Instant::now() - Duration::from_secs(5);
+        assert!(!app.tick());
+    }
+
+    #[test]
+    fn default_target_increments_at_two_minutes() {
+        let mut s = Session::default();
+        s.advance(119_999);
+        assert_eq!(s.expected(), 0);
+        s.advance(1);
+        assert_eq!(s.expected(), 1);
+        s.advance(10_980_000);
+        assert_eq!(s.expected(), 92);
+        s.completed = 95;
+        assert_eq!(s.balance(), -3);
+    }
+    #[test]
+    fn custom_rate_uses_exact_boundaries_without_drift() {
+        let mut s = Session {
+            rate: 37,
+            ..Session::default()
+        };
+        s.advance(97_297);
+        assert_eq!(s.expected(), 0);
+        assert_eq!(s.next_ms(), 1);
+        s.advance(1);
+        assert_eq!(s.expected(), 1);
+        s.advance(3_600_000 - 97_298);
+        assert_eq!(s.expected(), 37);
+    }
+    #[test]
+    fn shift_cap_stops_target_and_time() {
+        let mut s = Session {
+            hours: 0,
+            minutes: 5,
+            started: true,
+            ..Session::default()
+        };
+        s.advance(u64::MAX);
+        assert!(s.finished());
+        assert_eq!(s.elapsed_ms, 300_000);
+        assert_eq!(s.expected(), 2);
+        s.advance(120_000);
+        assert_eq!(s.expected(), 2);
+        assert_eq!(s.target(), 2);
+    }
+}
