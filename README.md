@@ -28,6 +28,10 @@ app, unpin it, then launch the rebuilt EXE and pin it again.
 5. At the shift limit, time and target increments stop. You can still record completions.
 6. Use **New shift** to clear progress while retaining your settings.
 
+The compact shift view uses a pink accent, fits without scrolling, and follows
+your system's light or dark appearance. Dark mode uses a pure black background
+and near-black surfaces for OLED displays.
+
 At the end of a shift, the app shows a **Shift complete** message and six seconds
 of fireworks. On Windows it also requests a taskbar flash and plays the system
 information sound once. On macOS it requests attention in the Dock and plays a
@@ -44,7 +48,7 @@ finish alert to run.
 
 The expected count is rounded down to whole disputes. For example, 3h 05m at 30/hour expects 92 disputes. Rates that do not divide evenly into an hour use precise elapsed-time arithmetic without accumulating interval rounding errors.
 
-Progress is stored locally using eframe persistence and saved every second and on normal close. Reopening restores progress **paused**; time while the app is closed is excluded. Pause before putting the computer to sleep. There are no accounts or network services.
+Progress is stored locally using eframe persistence and saved every second and on normal close. Reopening restores progress **paused**; time while the app is closed is excluded. Pause before putting the computer to sleep. There are no accounts. The app checks GitHub Releases once at launch and can be used offline.
 
 ## Checks
 
@@ -58,6 +62,10 @@ cargo fmt --check
 
 Download the Windows executable or the universal macOS disk image from the
 [GitHub Releases page](https://github.com/dwov/dispute-pace/releases).
+
+When a newer stable release is available, the app displays a notification for
+10 seconds. Select **Download update** to open GitHub Releases in your browser.
+The app continues running while you decide whether to update.
 
 On Windows, run `Dispute-Pace-Windows-x64.exe`. On macOS, open the disk image
 and drag Dispute Pace into Applications. The universal app supports Apple Silicon
