@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+mod theme;
 mod updates;
 
 #[derive(Serialize, Deserialize)]
@@ -17,6 +18,8 @@ struct Session {
     started: bool,
     always_on_top: bool,
     finish_sound: bool,
+    theme: theme::ThemeChoice,
+    compact: bool,
 }
 
 impl Default for Session {
@@ -30,6 +33,8 @@ impl Default for Session {
             started: false,
             always_on_top: false,
             finish_sound: true,
+            theme: theme::ThemeChoice::System,
+            compact: false,
         }
     }
 }
@@ -65,6 +70,7 @@ impl Session {
         self.hours = self.hours.min(24);
         self.minutes = self.minutes.min(59);
         self.elapsed_ms = self.elapsed_ms.min(self.duration_ms());
+        self.compact &= self.started;
     }
 }
 
@@ -146,6 +152,8 @@ struct PaceApp {
     confirm_reset: bool,
     celebration: Option<Celebration>,
     updates: updates::UpdateCheck,
+    theme_monitor: theme::ThemeMonitor,
+    compact_settings_open: bool,
 }
 
 impl PaceApp {
@@ -157,7 +165,7 @@ impl PaceApp {
             .and_then(|s| eframe::get_value(s, "session"))
             .unwrap_or_default();
         session.sanitize();
-        fit_viewport(&cc.egui_ctx, session.started);
+        fit_viewport(&cc.egui_ctx, session.started, session.compact);
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 if session.always_on_top {
@@ -166,6 +174,8 @@ impl PaceApp {
                     egui::WindowLevel::Normal
                 },
             ));
+        let mut theme_monitor = theme::ThemeMonitor::default();
+        theme_monitor.refresh(&cc.egui_ctx, session.theme, true);
         Self {
             session,
             running: false,
@@ -173,6 +183,8 @@ impl PaceApp {
             confirm_reset: false,
             celebration: None,
             updates: updates::UpdateCheck::start(&cc.egui_ctx),
+            theme_monitor,
+            compact_settings_open: false,
         }
     }
 
@@ -343,10 +355,22 @@ fn paint_fireworks(ctx: &egui::Context, age: f32) {
     }
 }
 
-fn fit_viewport(ctx: &egui::Context, started: bool) {
-    let size = egui::vec2(320.0, if started { 340.0 } else { 420.0 });
-    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
-    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+const COMPACT_SIZE: egui::Vec2 = egui::vec2(264.0, 110.0);
+
+fn fit_viewport(ctx: &egui::Context, started: bool, compact: bool) {
+    let size = if compact {
+        COMPACT_SIZE
+    } else {
+        egui::vec2(320.0, if started { 340.0 } else { 420.0 })
+    };
+    for command in [
+        egui::ViewportCommand::Decorations(!compact),
+        egui::ViewportCommand::Resizable(!compact),
+        egui::ViewportCommand::MinInnerSize(size),
+        egui::ViewportCommand::InnerSize(size),
+    ] {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+    }
 }
 
 fn clock(ms: u64) -> String {
@@ -366,6 +390,292 @@ fn stat(ui: &mut egui::Ui, label: &str, value: &str, muted: Color32) {
 }
 
 impl PaceApp {
+    fn set_compact(&mut self, ctx: &egui::Context, compact: bool) {
+        self.session.compact = compact && self.session.started;
+        if self.session.compact {
+            self.session.always_on_top = true;
+            self.apply_window_level(ctx);
+        }
+        self.compact_settings_open = false;
+        fit_viewport(ctx, self.session.started, self.session.compact);
+    }
+
+    fn apply_window_level(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::WindowLevel(if self.session.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }),
+        );
+    }
+
+    fn settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Settings").strong());
+        ui.separator();
+        if ui
+            .add_enabled(
+                self.session.started,
+                egui::Button::new(if self.session.compact {
+                    "Exit compact mode"
+                } else {
+                    "Enter compact mode"
+                }),
+            )
+            .clicked()
+        {
+            ui.close_menu();
+            self.set_compact(ctx, !self.session.compact);
+        }
+        if ui
+            .checkbox(&mut self.session.always_on_top, "Keep on top")
+            .changed()
+        {
+            self.apply_window_level(ctx);
+        }
+        ui.checkbox(&mut self.session.finish_sound, "Finish sound");
+        ui.separator();
+        ui.label("Theme");
+        let previous = self.session.theme;
+        ui.horizontal(|ui| {
+            for (choice, label) in [
+                (theme::ThemeChoice::System, "System"),
+                (theme::ThemeChoice::Light, "Light"),
+                (theme::ThemeChoice::Dark, "Dark"),
+            ] {
+                ui.selectable_value(&mut self.session.theme, choice, label);
+            }
+        });
+        if self.session.theme != previous {
+            self.theme_monitor.refresh(ctx, self.session.theme, true);
+        }
+        ui.separator();
+        if ui.button("Preview celebration").clicked() {
+            ui.close_menu();
+            self.compact_settings_open = false;
+            self.celebrate(ctx, true);
+        }
+        if ui
+            .add_enabled(
+                !self.updates.checking(),
+                egui::Button::new(if self.updates.checking() {
+                    "Checking for updates…"
+                } else {
+                    "Check for updates"
+                }),
+            )
+            .clicked()
+        {
+            self.updates.check(ctx);
+            self.compact_settings_open = false;
+            ui.close_menu();
+        }
+        ui.small(concat!("Dispute Pace v", env!("CARGO_PKG_VERSION")));
+    }
+
+    fn show_compact_settings(&mut self, ctx: &egui::Context) {
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("compact-settings"),
+            egui::ViewportBuilder::default()
+                .with_title("Dispute Pace Settings")
+                .with_inner_size([300.0, 300.0])
+                .with_resizable(false)
+                .with_window_level(egui::WindowLevel::AlwaysOnTop),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    self.set_compact(ctx, false);
+                    return;
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.compact_settings_open = false;
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.settings(ctx, ui);
+                });
+            },
+        );
+    }
+
+    fn show_compact(&mut self, ctx: &egui::Context, hovered: bool) -> egui::Rect {
+        let palette = Palette::for_theme(ctx.theme());
+        let balance = self.session.balance();
+        let color = if balance > 0 {
+            palette.behind
+        } else {
+            palette.accent
+        };
+        let status = if self.session.finished() {
+            "Finished"
+        } else if self.running {
+            "Working"
+        } else {
+            "Paused"
+        };
+        let status_color = if self.running {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        let direction = if balance > 0 {
+            "behind"
+        } else if balance < 0 {
+            "ahead"
+        } else {
+            "on pace"
+        };
+        let remaining = self
+            .session
+            .duration_ms()
+            .saturating_sub(self.session.elapsed_ms);
+        let next = if self.session.finished() {
+            "Complete".to_owned()
+        } else if self.session.next_ms() <= remaining {
+            clock(self.session.next_ms().div_ceil(1000) * 1000)[3..].to_owned()
+        } else {
+            "Last interval".to_owned()
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.panel).inner_margin(7))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let drag = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} {status}",
+                                    if self.running { "●" } else { "○" }
+                                ))
+                                .size(11.0)
+                                .color(status_color),
+                            )
+                            .sense(egui::Sense::drag()),
+                        );
+                        if drag.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if hovered {
+                                if ui
+                                    .button(RichText::new("⚙").size(14.0))
+                                    .on_hover_text("Settings")
+                                    .clicked()
+                                {
+                                    self.compact_settings_open = true;
+                                }
+                                let score = if balance == 0 {
+                                    "On pace".to_owned()
+                                } else {
+                                    format!("{} {direction}", balance.abs())
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{score} · {next}"))
+                                            .size(10.0)
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                );
+                            } else {
+                                ui.label(RichText::new("⌄").size(11.0).color(palette.muted));
+                            }
+                        });
+                    });
+                    if hovered {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ Dispute completed")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.action_text),
+                                )
+                                .fill(palette.action_fill)
+                                .min_size(egui::vec2(ui.available_width(), 31.0)),
+                            )
+                            .clicked()
+                        {
+                            self.session.completed = self.session.completed.saturating_add(1);
+                        }
+                        ui.columns(2, |cols| {
+                            let width = cols[0].available_width();
+                            if cols[0]
+                                .add_enabled(
+                                    !self.session.finished(),
+                                    egui::Button::new(if self.running {
+                                        "Pause"
+                                    } else {
+                                        "Resume"
+                                    })
+                                    .min_size(egui::vec2(width, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.running = !self.running;
+                                self.last_tick = Instant::now();
+                            }
+                            let width = cols[1].available_width();
+                            if cols[1]
+                                .add_enabled(
+                                    self.session.completed > 0,
+                                    egui::Button::new("Undo").min_size(egui::vec2(width, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.session.completed -= 1;
+                            }
+                        });
+                    } else {
+                        ui.columns(2, |cols| {
+                            cols[0].spacing_mut().item_spacing.y = 0.0;
+                            let count = balance.abs().to_string();
+                            cols[0].label(
+                                RichText::new(&count)
+                                    .size(if count.len() > 5 { 18.0 } else { 30.0 })
+                                    .strong()
+                                    .color(color),
+                            );
+                            cols[0].label(
+                                RichText::new(if balance == 0 {
+                                    direction.to_owned()
+                                } else {
+                                    format!("disputes {direction}")
+                                })
+                                .size(11.0)
+                                .color(color),
+                            );
+                            cols[1].with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(if self.session.finished() {
+                                        "Shift"
+                                    } else {
+                                        "Next in"
+                                    })
+                                    .size(10.0)
+                                    .color(palette.muted),
+                                );
+                                ui.label(RichText::new(&next).size(18.0).strong());
+                            });
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(
+                                self.session.elapsed_ms as f32
+                                    / self.session.duration_ms().max(1) as f32,
+                            )
+                            .desired_height(3.0)
+                            .fill(palette.action_fill),
+                        );
+                    }
+                })
+                .response
+                .rect
+            })
+            .inner
+    }
+
     fn show_main(&mut self, ctx: &egui::Context) -> egui::Rect {
         let palette = Palette::for_theme(ctx.theme());
         let accent = palette.accent;
@@ -380,22 +690,8 @@ impl PaceApp {
                     ui.label(RichText::new(status).size(12.0).color(if self.running { accent } else { muted }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button(RichText::new("⚙").size(18.0).color(muted), |ui| {
-                            ui.set_min_width(180.0);
-                            ui.label(RichText::new("Settings").strong());
-                            ui.separator();
-                            if ui.checkbox(&mut self.session.always_on_top, "Keep on top")
-                                .on_hover_text("Keep this window above other apps.").changed() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.session.always_on_top {
-                                    egui::WindowLevel::AlwaysOnTop
-                                } else { egui::WindowLevel::Normal }));
-                            }
-                            ui.checkbox(&mut self.session.finish_sound, "Finish sound")
-                                .on_hover_text("Play a system sound once when your shift ends.");
-                            ui.separator();
-                            if ui.button("Preview celebration").on_hover_text("Try the fireworks and finish alert without changing your shift.").clicked() {
-                                ui.close_menu();
-                                self.celebrate(ctx, true);
-                            }
+                            ui.set_min_width(220.0);
+                            self.settings(ctx, ui);
                         }).response.on_hover_text("Settings");
                     });
                 });
@@ -428,7 +724,7 @@ impl PaceApp {
                         self.session.started = true;
                         self.running = true;
                         self.last_tick = Instant::now();
-                        fit_viewport(ctx, true);
+                        fit_viewport(ctx, true, false);
                     }
                     ui.label(RichText::new("Exclude breaks. Pause when you step away.").size(11.0).color(muted));
                 } else {
@@ -500,7 +796,20 @@ impl eframe::App for PaceApp {
             self.celebrate(ctx, false);
         }
         ctx.request_repaint_after(Duration::from_millis(100));
-        self.show_main(ctx);
+        self.theme_monitor.refresh(ctx, self.session.theme, false);
+        if self.session.compact {
+            let hovered = ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| i.screen_rect().contains(pos))
+            });
+            self.show_compact(ctx, hovered || self.compact_settings_open);
+            if self.compact_settings_open {
+                self.show_compact_settings(ctx);
+            }
+        } else {
+            self.show_main(ctx);
+        }
         if self.confirm_reset {
             egui::Window::new("Start a new shift?")
                 .collapsible(false)
@@ -516,7 +825,7 @@ impl eframe::App for PaceApp {
                             self.running = false;
                             self.confirm_reset = false;
                             self.celebration = None;
-                            fit_viewport(ctx, false);
+                            fit_viewport(ctx, false, false);
                         }
                         if ui.button("Keep current shift").clicked() {
                             self.confirm_reset = false;
@@ -525,7 +834,25 @@ impl eframe::App for PaceApp {
                 });
         }
         if let Some(celebration) = &mut self.celebration {
-            if celebration.show(ctx, self.session.completed, self.session.elapsed_ms) {
+            let completed = self.session.completed;
+            let elapsed = self.session.elapsed_ms;
+            let dismissed = if self.session.compact {
+                ctx.show_viewport_immediate(
+                    egui::ViewportId::from_hash_of("compact-celebration"),
+                    egui::ViewportBuilder::default()
+                        .with_title("Dispute Pace")
+                        .with_inner_size([320.0, 340.0])
+                        .with_resizable(false)
+                        .with_window_level(egui::WindowLevel::AlwaysOnTop),
+                    |ctx, _| {
+                        ctx.input(|i| i.viewport().close_requested())
+                            || celebration.show(ctx, completed, elapsed)
+                    },
+                )
+            } else {
+                celebration.show(ctx, completed, elapsed)
+            };
+            if dismissed {
                 self.celebration = None;
             }
         }
@@ -571,6 +898,47 @@ mod tests {
     }
 
     #[test]
+    fn compact_controls_fit_the_same_fixed_window_in_both_states() {
+        let ctx = egui::Context::default();
+        configure_themes(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, COMPACT_SIZE);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for (elapsed_ms, completed) in [(0, 0), (11_358_000, 91), (25_200_000, 210)] {
+                for hovered in [false, true] {
+                    let mut app = PaceApp {
+                        session: Session {
+                            started: true,
+                            compact: true,
+                            elapsed_ms,
+                            completed,
+                            ..Session::default()
+                        },
+                        running: elapsed_ms != 25_200_000,
+                        last_tick: Instant::now(),
+                        confirm_reset: false,
+                        celebration: None,
+                        updates: updates::UpdateCheck::default(),
+                        theme_monitor: theme::ThemeMonitor::default(),
+                        compact_settings_open: false,
+                    };
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        system_theme: Some(theme),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        let bounds = app.show_compact(ctx, hovered);
+                        assert!(
+                            screen.contains_rect(bounds),
+                            "{bounds:?} exceeds {screen:?} (hovered: {hovered})"
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn main_controls_fit_without_scrolling() {
         let ctx = egui::Context::default();
         configure_themes(&ctx);
@@ -593,6 +961,8 @@ mod tests {
                     confirm_reset: false,
                     celebration: None,
                     updates: updates::UpdateCheck::default(),
+                    theme_monitor: theme::ThemeMonitor::default(),
+                    compact_settings_open: false,
                 };
                 let height = if started { 340.0 } else { 420.0 };
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, height));
@@ -686,6 +1056,8 @@ mod tests {
             confirm_reset: false,
             celebration: None,
             updates: updates::UpdateCheck::default(),
+            theme_monitor: theme::ThemeMonitor::default(),
+            compact_settings_open: false,
         };
         assert!(!app.tick());
         assert_eq!(app.session.elapsed_ms, 59_999);

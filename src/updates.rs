@@ -19,7 +19,14 @@ fn newer_version(tag: &str, installed: &str) -> Option<Version> {
     (latest.pre.is_empty() && latest.cmp_precedence(&installed).is_gt()).then_some(latest)
 }
 
-fn fetch_update() -> Option<Version> {
+#[derive(Debug)]
+enum CheckResult {
+    Available(Version),
+    Current,
+    Unavailable,
+}
+
+fn fetch_update() -> Option<CheckResult> {
     let release = reqwest::blocking::Client::builder()
         .user_agent(concat!("Dispute-Pace/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(8))
@@ -32,41 +39,79 @@ fn fetch_update() -> Option<Version> {
         .ok()?
         .json::<Release>()
         .ok()?;
-    newer_version(&release.tag_name, env!("CARGO_PKG_VERSION"))
+    Version::parse(
+        release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name),
+    )
+    .ok()?;
+    Some(
+        match newer_version(&release.tag_name, env!("CARGO_PKG_VERSION")) {
+            Some(version) => CheckResult::Available(version),
+            None => CheckResult::Current,
+        },
+    )
 }
 
 #[derive(Default)]
 pub struct UpdateCheck {
-    pending: Option<Receiver<Option<Version>>>,
-    notice: Option<(Version, Instant)>,
+    pending: Option<Receiver<CheckResult>>,
+    manual: bool,
+    notice: Option<(CheckResult, Instant)>,
 }
 
 impl UpdateCheck {
     pub fn start(ctx: &egui::Context) -> Self {
+        let mut check = Self::default();
+        check.begin(ctx, false);
+        check
+    }
+
+    pub fn checking(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn check(&mut self, ctx: &egui::Context) {
+        self.begin(ctx, true);
+    }
+
+    fn begin(&mut self, ctx: &egui::Context, manual: bool) {
+        self.manual |= manual;
+        if self.pending.is_some() {
+            return;
+        }
+        self.notice = None;
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(fetch_update());
+            let _ = sender.send(fetch_update().unwrap_or(CheckResult::Unavailable));
             ctx.request_repaint();
         });
-        Self {
-            pending: Some(receiver),
-            notice: None,
-        }
+        self.pending = Some(receiver);
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
-                Ok(version) => {
+                Ok(result) => {
                     self.pending = None;
-                    self.notice = version.map(|version| (version, Instant::now()));
+                    if self.manual || matches!(result, CheckResult::Available(_)) {
+                        self.notice = Some((result, Instant::now()));
+                    }
+                    self.manual = false;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    if self.manual {
+                        self.notice = Some((CheckResult::Unavailable, Instant::now()));
+                    }
+                    self.manual = false;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let Some((version, shown_at)) = &self.notice else {
+        let Some((result, shown_at)) = &self.notice else {
             return;
         };
         let remaining = NOTICE_DURATION.saturating_sub(shown_at.elapsed());
@@ -76,19 +121,36 @@ impl UpdateCheck {
         }
         let mut open = true;
         let mut download = false;
-        egui::Window::new("Update available")
-            .id(egui::Id::new("release-update"))
-            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(format!("Dispute Pace v{version} is available."));
-                if ui.button("Download update").clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(RELEASES_URL));
-                    download = true;
+        egui::Window::new(match result {
+            CheckResult::Available(_) => "Update available",
+            CheckResult::Current => "Up to date",
+            CheckResult::Unavailable => "Update check failed",
+        })
+        .id(egui::Id::new("release-update"))
+        .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+        .default_width(220.0)
+        .max_width(228.0)
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_max_width(228.0);
+            match result {
+                CheckResult::Available(version) => {
+                    ui.label(format!("Dispute Pace v{version} is available."));
+                    if ui.button("Download update").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(RELEASES_URL));
+                        download = true;
+                    }
                 }
-            });
+                CheckResult::Current => {
+                    ui.label("You're running the latest version.");
+                }
+                CheckResult::Unavailable => {
+                    ui.label("Couldn't reach GitHub. Try again later.");
+                }
+            }
+        });
         if !open || download {
             self.notice = None;
         } else {
@@ -114,9 +176,12 @@ mod tests {
     fn notice_expires_without_another_release_check() {
         let ctx = egui::Context::default();
         let (sender, receiver) = mpsc::channel();
-        sender.send(Some(Version::new(1, 0, 0))).unwrap();
+        sender
+            .send(CheckResult::Available(Version::new(1, 0, 0)))
+            .unwrap();
         let mut update = UpdateCheck {
             pending: Some(receiver),
+            manual: false,
             notice: None,
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| update.show(ctx));
@@ -125,5 +190,22 @@ mod tests {
         *shown_at -= NOTICE_DURATION;
         let _ = ctx.run(egui::RawInput::default(), |ctx| update.show(ctx));
         assert!(update.notice.is_none());
+    }
+
+    #[test]
+    fn manual_check_reports_up_to_date_and_startup_stays_quiet() {
+        for manual in [true, false] {
+            let ctx = egui::Context::default();
+            let (sender, receiver) = mpsc::channel();
+            sender.send(CheckResult::Current).unwrap();
+            let mut update = UpdateCheck {
+                pending: Some(receiver),
+                manual,
+                notice: None,
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| update.show(ctx));
+            assert_eq!(update.notice.is_some(), manual);
+            assert!(!update.checking());
+        }
     }
 }

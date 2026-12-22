@@ -28,9 +28,18 @@ app, unpin it, then launch the rebuilt EXE and pin it again.
 5. At the shift limit, time and target increments stop. You can still record completions.
 6. Use **New shift** to clear progress while retaining your settings.
 
-The compact shift view uses a pink accent, fits without scrolling, and follows
-your system's light or dark appearance. Dark mode uses a pure black background
-and near-black surfaces for OLED displays.
+The shift view uses a pink accent and fits without scrolling. Choose **System**,
+**Light**, or **Dark** in Settings. System follows changes to your operating
+system's appearance. Dark mode uses a pure black background and near-black
+surfaces for OLED displays.
+
+During a shift, choose **Enter compact mode** from Settings to switch to a small,
+fixed-size status strip. The counter, countdown, and progress remain visible at
+a glance. Hover over the strip to reveal the completion button, pause/resume,
+undo, and Settings. The strip stays the same size while hovering. Drag the
+status label to reposition it. Open Settings from the strip and choose
+**Exit compact mode** to return to the full view without losing shift progress.
+Compact mode enables **Keep on top**, which can be turned off in Settings.
 
 At the end of a shift, the app shows a **Shift complete** message and six seconds
 of fireworks. On Windows it also requests a taskbar flash and plays the system
@@ -48,7 +57,7 @@ finish alert to run.
 
 The expected count is rounded down to whole disputes. For example, 3h 05m at 30/hour expects 92 disputes. Rates that do not divide evenly into an hour use precise elapsed-time arithmetic without accumulating interval rounding errors.
 
-Progress is stored locally using eframe persistence and saved every second and on normal close. Reopening restores progress **paused**; time while the app is closed is excluded. Pause before putting the computer to sleep. There are no accounts. The app checks GitHub Releases once at launch and can be used offline.
+Progress is stored locally using eframe persistence and saved every second and on normal close. Reopening restores progress **paused**; time while the app is closed is excluded. Pause before putting the computer to sleep. There are no accounts. The app checks GitHub Releases once at launch and can be used offline. Settings also shows the installed version and offers **Check for updates**.
 
 ## Checks
 

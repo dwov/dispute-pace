@@ -13,9 +13,9 @@ foreach ($size in $sizes) {
     $tile.AddArc(184, 184, 64, 64, 0, 90)
     $tile.AddArc(8, 184, 64, 64, 90, 90)
     $tile.CloseFigure()
-    $background = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(27, 34, 41))
-    $accent = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(99, 218, 185), 17)
-    $hand = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(239, 248, 245), 17)
+    $background = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::Black)
+    $accent = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 179, 199), 19)
+    $hand = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 179, 199), 19)
     $hand.StartCap = 'Round'; $hand.EndCap = 'Round'
     $g.FillPath($background, $tile)
     $g.DrawEllipse($accent, 51, 51, 154, 154)
